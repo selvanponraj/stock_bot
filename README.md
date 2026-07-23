@@ -502,7 +502,12 @@ Copy `.env.example` to `.env` and fill in your values.
 
 | Variable | Default | Required | Description |
 |----------|---------|----------|-------------|
-| `OPENAI_API_KEY` | — | Yes | OpenAI API key for GPT-4o scoring |
+| `LLM_API_KEY` | — | Yes* | API key for LiteLLM / OpenAI-compatible proxy scoring |
+| `OPENAI_API_KEY` | — | Yes* | Fallback API key if `LLM_API_KEY` is unset |
+| `LLM_BASE_URL` | — | No | Base URL for a LiteLLM / OpenAI-compatible proxy (omit to use `api.openai.com`) |
+| `LLM_MODEL` | `gpt-5.4-mini` | No | Model name or route exposed by the LLM provider |
+| `LLM_API_MODE` | `chat` | No | API style: `chat` for Chat Completions or `responses` for Responses-mode models |
+| `BOT_CAPITAL_BASE_USD` | — | No | Optional dedicated capital cap. When set, allocations and portfolio tracking use this amount instead of the full IBKR account value |
 | `FINNHUB_API_KEY` | — | Recommended | Finnhub API key — used as news fallback when IBKR is unavailable |
 | `IB_MODE` | `paper` | No | `paper` or `live` — controls which port and account are used |
 | `IB_HOST` | `127.0.0.1` | No | TWS or IB Gateway host |
@@ -515,6 +520,8 @@ Copy `.env.example` to `.env` and fill in your values.
 | `IB_CURRENCY` | `USD` | No | Currency for all orders |
 | `LOG_LEVEL` | `INFO` | No | `DEBUG`, `INFO`, `WARNING`, or `ERROR` |
 | `LOG_FILE` | `logs/stock_bot.log` | No | Path to the rotating log file |
+
+\* One of `LLM_API_KEY` or `OPENAI_API_KEY` is required.
 
 ---
 
@@ -589,21 +596,40 @@ IBKR provides the brokerage account, market data, news feed, and order execution
 
 ---
 
-### 2. OpenAI (GPT-4o)
+### 2. LLM scoring (OpenAI or LiteLLM proxy)
 
-Used for AI catalyst scoring in Stage 5 of the pipeline.
+Used for AI catalyst scoring in Stage 5 of the pipeline. Point at OpenAI directly, or at a local LiteLLM / OpenAI-compatible proxy.
 
 | Step | Link |
 |------|------|
-| Create an account & get an API key | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) |
+| Create an OpenAI account & get an API key | [platform.openai.com/api-keys](https://platform.openai.com/api-keys) |
+| LiteLLM proxy docs | [docs.litellm.ai](https://docs.litellm.ai/) |
 
-**Setup steps:**
+**Direct OpenAI setup:**
 1. Sign up or log in at [platform.openai.com](https://platform.openai.com)
 2. Go to **API Keys** and create a new secret key
-3. Set `OPENAI_API_KEY` in your `.env` to this key
-4. Ensure your account has GPT-4o access (requires a paid tier — add billing at [platform.openai.com/settings/billing](https://platform.openai.com/settings/billing))
+3. Set `LLM_API_KEY` (or `OPENAI_API_KEY`) in your environment
+4. Leave `LLM_BASE_URL` unset (defaults to `api.openai.com`)
+5. Optionally set `LLM_MODEL` (default `gpt-5.4-mini`) and `LLM_API_MODE=chat`
+
+**LiteLLM / proxy setup:**
+1. Run your proxy (e.g. `http://localhost:4000`)
+2. Set `LLM_BASE_URL` to the proxy base URL
+3. Set `LLM_API_KEY` to the key the proxy expects
+4. Set `LLM_MODEL` to the proxy route/model name
+5. Set `LLM_API_MODE` to `chat` or `responses` depending on the route
 
 > Each morning run scores ~20–50 tickers. At GPT-4o pricing this costs approximately **$0.05–$0.20 per day**.
+
+### Dedicated bot capital
+
+If you do not want the bot to size orders from your full IBKR account, set:
+
+```env
+BOT_CAPITAL_BASE_USD=30000
+```
+
+When present, the bot uses that amount as its starting seed for allocation sizing and session tracking instead of the live IBKR account value. After the first saved session, future runs roll forward from the bot's own prior `portfolio_close_value`, so the strategy compounds independently of the larger brokerage account.
 
 ---
 

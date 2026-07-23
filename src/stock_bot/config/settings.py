@@ -1,6 +1,7 @@
 # src/stock_bot/config/settings.py
 import os
 from dataclasses import dataclass
+
 from dotenv import load_dotenv
 
 load_dotenv()
@@ -21,6 +22,19 @@ class IBSettings:
 class LoggingSettings:
     level: str
     file: str
+
+
+@dataclass
+class BotSettings:
+    capital_base_usd: float | None
+
+
+@dataclass
+class AISettings:
+    api_key: str
+    base_url: str | None
+    model: str
+    api_mode: str
 
 
 def load_ib_settings() -> IBSettings:
@@ -51,8 +65,27 @@ def load_logging_settings() -> LoggingSettings:
     )
 
 
+def load_bot_settings() -> BotSettings:
+    raw = os.getenv("BOT_CAPITAL_BASE_USD", "").strip()
+    return BotSettings(capital_base_usd=float(raw) if raw else None)
+
+
+def load_ai_settings() -> AISettings:
+    # Prefer LLM_* (LiteLLM / OpenAI-compatible proxy); fall back to OPENAI_API_KEY.
+    api_key = os.getenv("LLM_API_KEY", "").strip() or os.getenv("OPENAI_API_KEY", "")
+    base_url = os.getenv("LLM_BASE_URL", "").strip() or None
+    return AISettings(
+        api_key=api_key,
+        base_url=base_url,
+        model=os.getenv("LLM_MODEL", "gpt-5.4-mini"),
+        api_mode=os.getenv("LLM_API_MODE", "chat").strip().lower(),
+    )
+
+
 ib_settings = load_ib_settings()
 logging_settings = load_logging_settings()
+bot_settings = load_bot_settings()
+ai_settings = load_ai_settings()
 
 
 def load_finnhub_api_key() -> str:

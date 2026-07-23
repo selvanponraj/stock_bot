@@ -9,7 +9,7 @@ import sys
 from pathlib import Path
 
 from stock_bot.core.logging_config import setup_logging
-from stock_bot.config.settings import ib_settings
+from stock_bot.config.settings import ib_settings, bot_settings
 from stock_bot.brokers.ib.connect_disconnect import connect_ib_async, disconnect_ib
 from stock_bot.brokers.ib.buy_stocks import buy_stock_async, get_price_async, place_trailing_stop_async
 from stock_bot.data_sources.scanner import get_scanner_universe_async
@@ -624,26 +624,49 @@ async def main():
     # ------------------------------------------------------------------ #
     _portfolio = load_portfolio(test_mode=test_mode)
 
-    # cash_balance  — CashBalance from IBKR: used for order sizing only so we
-    #                 never allocate against margin or unsettled positions.
-    # record_open   — NetLiquidation from IBKR: the true account value recorded
-    #                 as portfolio_open_value. After overnight liquidation these
-    #                 are equal; keeping them separate makes the intent explicit.
-    cash_balance = get_live_account_value(ib)
-    record_open = get_net_liquidation(ib)
-
-    if cash_balance is not None:
-        open_value = cash_balance * 0.97  # 3% reserve against fill-price slippage
-        logger.info("Order sizing base: $%.2f (97%% of $%.2f CashBalance)", open_value, cash_balance)
-    else:
-        open_value = _get_open_value(_portfolio)
-        logger.info("Order sizing base: $%.2f (from portfolio.json — IBKR unavailable)", open_value)
-
-    if record_open is not None:
-        logger.info("Portfolio open value: $%.2f (NetLiquidation from IBKR)", record_open)
-    else:
+    # Capital base priority:
+    # 1) If BOT_CAPITAL_BASE_USD is set, use it as the initial seed only.
+    #    After the first saved session, roll forward using the bot's own prior
+    #    portfolio_close_value from portfolio.json / portfolio_test.json.
+    # 2) Otherwise:
+    #    cash_balance — CashBalance from IBKR: used for order sizing only so we
+    #                   never allocate against margin or unsettled positions.
+    #    record_open  — NetLiquidation from IBKR: the true account value recorded
+    #                   as portfolio_open_value.
+    if bot_settings.capital_base_usd is not None:
+        if _portfolio.get("sessions"):
+            open_value = _get_open_value(_portfolio)
+            logger.info(
+                "Order sizing base: $%.2f (rolling from prior bot session close)",
+                open_value,
+            )
+        else:
+            open_value = bot_settings.capital_base_usd
+            logger.info(
+                "Order sizing base: $%.2f (initial seed from BOT_CAPITAL_BASE_USD)",
+                open_value,
+            )
         record_open = open_value
-        logger.warning("Portfolio open value: falling back to CashBalance $%.2f (NetLiquidation unavailable)", record_open)
+        logger.info("Portfolio open value: $%.2f (dedicated bot capital)", record_open)
+    else:
+        cash_balance = get_live_account_value(ib)
+        record_open = get_net_liquidation(ib)
+
+        if cash_balance is not None:
+            open_value = cash_balance * 0.97  # 3% reserve against fill-price slippage
+            logger.info("Order sizing base: $%.2f (97%% of $%.2f CashBalance)", open_value, cash_balance)
+        else:
+            open_value = _get_open_value(_portfolio)
+            logger.info("Order sizing base: $%.2f (from portfolio.json — IBKR unavailable)", open_value)
+
+        if record_open is not None:
+            logger.info("Portfolio open value: $%.2f (NetLiquidation from IBKR)", record_open)
+        else:
+            record_open = open_value
+            logger.warning(
+                "Portfolio open value: falling back to CashBalance $%.2f (NetLiquidation unavailable)",
+                record_open,
+            )
 
     trades_by_ticker: dict[str, list] = {}
     if picks and test_mode:
