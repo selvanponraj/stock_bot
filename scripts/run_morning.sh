@@ -32,13 +32,21 @@ git stash pop 2>/dev/null || git stash drop 2>/dev/null || true
 # Wait for IBKR Gateway to be ready (retry up to 20 minutes)
 # Uses a real API handshake written to a temp file — avoids shell quoting issues with -c "..."
 # TCP connect alone passes even when the gateway isn't ready (socat is always up)
-echo "Waiting for IBKR Gateway on port 4002..."
-cat > /tmp/gw_check.py << 'PYEOF'
+IB_MODE_EFFECTIVE="${IB_MODE:-paper}"
+if [ "$IB_MODE_EFFECTIVE" = "live" ]; then
+    IB_PORT_EFFECTIVE="${IB_PORT_LIVE:-4001}"
+else
+    IB_PORT_EFFECTIVE="${IB_PORT_PAPER:-4002}"
+fi
+
+echo "Waiting for IBKR Gateway on port ${IB_PORT_EFFECTIVE}..."
+cat > /tmp/gw_check.py << PYEOF
 import socket, sys
+PORT = int(${IB_PORT_EFFECTIVE})
 try:
     s = socket.socket()
     s.settimeout(5)
-    s.connect(('127.0.0.1', 4002))
+    s.connect(('127.0.0.1', PORT))
     s.send(b'API\x00\x00\x00\x00\x09v100..176')
     data = s.recv(64)
     s.close()
@@ -63,17 +71,29 @@ if [ "$READY" -eq 0 ]; then
     exit 1
 fi
 
+# Clear any leftover positions/orders from previous session before running
+# Hard 2-minute timeout prevents a hung Gateway from blocking main.py all day
+echo "Running open_market_liquidate.py..."
+timeout 120 "$REPO/.venv/bin/python" "$REPO/scripts/open_market_liquidate.py" || echo "WARNING: open_market_liquidate failed or timed out after 120s"
+
 # Run the bot
+# Hard 1-hour timeout — main.py should complete in well under an hour.
+# Guards against an asyncio hang blocking the entire trading session.
 echo "Running main.py..."
-"$REPO/.venv/bin/python" -m stock_bot.main
+timeout 3600 "$REPO/.venv/bin/python" -m stock_bot.main
 EXIT_CODE=$?
 
-# Push morning picks to GitHub
-git add docs/data/portfolio.json
-if ! git diff --staged --quiet; then
-    git commit -m "portfolio: morning picks $(date +%Y-%m-%d)"
-    git push origin main
-    echo "portfolio.json pushed to GitHub"
+# Only push portfolio.json if main.py succeeded — mirrors run_close.sh behaviour.
+# A failed/timed-out run must not overwrite the dashboard with a partial session.
+if [ $EXIT_CODE -ne 0 ]; then
+    echo "WARNING: main.py exited with code $EXIT_CODE — skipping portfolio push"
+else
+    git add docs/data/portfolio.json
+    if ! git diff --staged --quiet; then
+        git commit -m "portfolio: morning picks $(date +%Y-%m-%d)"
+        git push origin main
+        echo "portfolio.json pushed to GitHub"
+    fi
 fi
 
 # Send morning email report

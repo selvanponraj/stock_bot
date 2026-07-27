@@ -8,7 +8,7 @@
   "score_floor": 4,
   "max_score_candidates": 30,
 
-  "_pre_score_comment": "Hard trend thresholds applied before GPT — stocks failing any are dropped without an AI call. null = no limit for that direction.",
+  "_pre_score_comment": "Hard trend thresholds applied before the LLM call — stocks failing any are dropped without an AI call. null = no limit for that direction.",
   "pre_score_trend_filters": {
     "daily":     {"min":  0.0, "max": null},
     "weekly":    {"min":  1.0, "max": null},
@@ -21,6 +21,8 @@
 
   "fill_wait_seconds": 60,
   "sell_wait_seconds": 45,
+  "multi_day_hold_min_score": 9,
+  "multi_day_max_days": 3,
 
   "_bracket_comment": "Bracket orders attached to every buy — take-profit fires at +take_profit_pct, stop-loss at -stop_loss_pct. Set to null to disable.",
   "take_profit_pct": 8.0,

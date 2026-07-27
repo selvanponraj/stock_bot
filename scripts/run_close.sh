@@ -1,8 +1,9 @@
 #!/bin/bash
 # run_close.sh — git pull, run close_of_day.py, push portfolio.json, send email report
 #
-# Cron entry (EC2, UTC):
-#   30 19 * * 1-5 /home/ubuntu/stock_bot/scripts/run_close.sh
+# Cron entry (EC2, ET — America/New_York):
+#   30 14 * * 1-5 /home/ubuntu/stock_bot/scripts/run_close.sh
+#   (2:30 PM ET — sells ~90 min before market close, before EventBridge stops instance at 3:30 PM)
 
 set -euo pipefail
 
@@ -28,8 +29,10 @@ echo "Pulling latest code from GitHub..."
 git pull origin main || echo "WARNING: git pull failed, continuing with existing code"
 
 # Sell positions and record close prices
+# Hard 45-min timeout — EventBridge stops the instance at 3:30 PM (1h after this runs)
+# so close_of_day must finish with time to spare for the git push.
 echo "Running close_of_day.py..."
-"$REPO/.venv/bin/python" scripts/close_of_day.py
+timeout 2700 "$REPO/.venv/bin/python" scripts/close_of_day.py
 EXIT_CODE=$?
 
 # Only push portfolio.json if close_of_day succeeded — prevents corrupting dashboard on failure

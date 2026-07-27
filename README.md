@@ -1,6 +1,6 @@
 # Inf Money Stock Bot
 
-A fully automated, catalyst-driven day-trading engine powered by Python, Interactive Brokers (IBKR), and GPT-4o. The bot scans the market every morning, scores hot stocks against real newswire data using AI, allocates capital proportionally to conviction, executes buy orders through IBKR, and publishes results to a live public dashboard via GitHub Pages.
+A fully automated, catalyst-driven day-trading engine powered by Python, Interactive Brokers (IBKR), and an LLM routed through a LiteLLM proxy. The bot scans the market every morning, scores hot stocks against real newswire data using AI, allocates capital proportionally to conviction, executes buy orders through IBKR, and publishes results to a live public dashboard via GitHub Pages.
 
 > **Paper trading only** — all defaults point at the IBKR paper account. Switching to live requires explicit configuration.
 
@@ -100,13 +100,13 @@ For every ticker that survived with news, **one year of daily price bars** is pu
 daily: +2.3% | weekly: +8.1% | monthly: +15.4% | quarterly: +22.0% | yearly: +45.2%
 ```
 
-This string is passed directly into the AI prompt as context. It allows GPT to see whether the stock has a healthy underlying trend or whether the catalyst is a one-day spike on an otherwise collapsing stock.
+This string is passed directly into the AI prompt as context. It allows the model to see whether the stock has a healthy underlying trend or whether the catalyst is a one-day spike on an otherwise collapsing stock.
 
 ---
 
-### Stage 5 — AI Scoring (GPT-4o)
+### Stage 5 — AI Scoring
 
-This is the core of the selection process. Every ticker with news gets its own **GPT-4o call**, and up to 10 run in **parallel** using a thread pool. See [AI Prompts & Scoring](#ai-prompts--scoring) for the full breakdown of what GPT receives and returns.
+This is the core of the selection process. Every ticker with news gets its own **LLM scoring call** through the configured LiteLLM proxy, and up to 10 run in **parallel** using a thread pool. See [AI Prompts & Scoring](#ai-prompts--scoring) for the full breakdown of what the model receives and returns.
 
 ---
 
@@ -168,9 +168,9 @@ This is the prompt currently used in production. It is injected with three piece
 - `{trend_summary}` — the multi-timeframe price trend string from Stage 4
 - `{news_items}` — up to 5 formatted news articles with timestamps, provider, headline, and first 300 characters of body
 
-The prompt instructs GPT to act as a **catalyst analyst**, not a general stock picker. The critical framing is that these stocks have **already moved 10–40% today** — GPT is asked to assess remaining upside, not confirm that a move happened.
+The prompt instructs the model to act as a **catalyst analyst**, not a general stock picker. The critical framing is that these stocks have **already moved 10–40% today** — the model is asked to assess remaining upside, not confirm that a move happened.
 
-GPT returns a JSON object with five fields:
+The model returns a JSON object with five fields:
 
 ---
 
@@ -221,7 +221,19 @@ Rates how likely the trade is to reverse sharply. Independent of catalyst qualit
 
 #### `expected_gain_pct` — float (remaining intraday upside %)
 
-GPT's conservative, realistic estimate of how much more the stock could gain **from the current price** within today's session.
+The model's conservative, realistic estimate of how much more the stock could gain **from the current price** within today's session.
+
+---
+
+### Dedicated bot capital
+
+If you do not want the bot to size orders from your full IBKR account, set:
+
+```env
+BOT_CAPITAL_BASE_USD=30000
+```
+
+When present, the bot uses that amount as its starting seed for allocation sizing and session tracking instead of the live IBKR account value. After the first saved session, future runs roll forward from the bot's own prior `portfolio_close_value`, so the strategy compounds independently of the larger brokerage account. This is useful when the brokerage account is larger than the amount you want this strategy to manage.
 
 | Scenario | Expected range |
 |----------|----------------|
@@ -241,7 +253,7 @@ Plain-English explanation of the catalyst and the key risk or conviction driver.
 
 ### Legacy Prompt: `picker_prompt.txt`
 
-An earlier, simpler design that asked GPT to pick **one stock per call** from its training data — politician disclosures, Reddit hype, breaking news, unusual volume. It is **not used in the current pipeline** and has been superseded by the scanner → news → `catalyst_prompt.txt` flow, which grounds every decision in live IBKR data rather than model knowledge.
+An earlier, simpler design that asked the model to pick **one stock per call** from its training data — politician disclosures, Reddit hype, breaking news, unusual volume. It is **not used in the current pipeline** and has been superseded by the scanner → news → `catalyst_prompt.txt` flow, which grounds every decision in live IBKR data rather than model knowledge.
 
 It is kept in the repo for reference.
 
@@ -251,7 +263,8 @@ It is kept in the repo for reference.
 
 | Parameter | Value | Reason |
 |-----------|-------|--------|
-| Model | `gpt-4o` | Best reasoning quality for financial analysis |
+| Model | `LLM_MODEL` (default `gpt-4o-mini`) | Routed through LiteLLM so you can swap upstream models without code changes |
+| API mode | `LLM_API_MODE` (default `chat`) | Use `responses` for GitHub Copilot / GPT-5 style routes that expect Responses API payloads |
 | Temperature | `0.3` | Near-deterministic — consistent, analytical, not creative |
 | Max tokens | `200` | Short JSON response only |
 | Parallelism | 10 workers | Score all tickers simultaneously to minimize latency |
@@ -486,11 +499,11 @@ Controls how many news articles are fetched and from which providers.
 | Field | Default | Meaning |
 |-------|---------|---------|
 | `providers` | `"FLY+BRFG+DJ-N"` | IBKR newswire codes to query, joined by `+`. Must match IBKR's supported provider codes for your subscription level. |
-| `max_articles` | `5` | Maximum articles per ticker sent to GPT. More articles give GPT better context but increase token usage and add latency to each parallel scoring call. |
+| `max_articles` | `5` | Maximum articles per ticker sent to the model. More articles give the model better context but increase token usage and add latency to each parallel scoring call. |
 
 **Tuning guidance:**
-- Increasing `max_articles` to `10` gives GPT more context on multi-day catalysts (e.g. ongoing FDA review) but increases cost and latency
-- Setting `max_articles` to `1` is the fastest option; GPT only sees the headline and first 300 characters — suitable for high-frequency scanning on many tickers
+- Increasing `max_articles` to `10` gives the model more context on multi-day catalysts (e.g. ongoing FDA review) but increases cost and latency
+- Setting `max_articles` to `1` is the fastest option; the model only sees the headline and first 300 characters — suitable for high-frequency scanning on many tickers
 - Remove provider codes from `providers` if you do not have a subscription to that newswire
 
 ---
@@ -501,7 +514,11 @@ Copy `.env.example` to `.env` and fill in your values.
 
 | Variable | Default | Required | Description |
 |----------|---------|----------|-------------|
-| `OPENAI_API_KEY` | — | Yes | OpenAI API key for GPT-4o scoring |
+| `LLM_API_KEY` | — | Yes | API key passed to the LiteLLM proxy for model scoring |
+| `LLM_BASE_URL` | `http://localhost:4000` | No | Base URL for the LiteLLM proxy's OpenAI-compatible endpoint |
+| `LLM_MODEL` | `gpt-4o-mini` | No | Model name or route exposed by the LiteLLM proxy |
+| `LLM_API_MODE` | `chat` | No | API style for the configured route: `chat` for Chat Completions or `responses` for Responses-mode models like GitHub Copilot GPT-5 routes |
+| `BOT_CAPITAL_BASE_USD` | — | No | Optional dedicated capital cap for this bot. When set, allocations and portfolio tracking use this amount instead of the full IBKR account value. |
 | `IB_MODE` | `paper` | No | `paper` or `live` — controls which port and account are used |
 | `IB_HOST` | `127.0.0.1` | No | TWS or IB Gateway host |
 | `IB_PORT_PAPER` | `4002` | No | Port for the paper trading Gateway |
@@ -523,7 +540,7 @@ stock_bot/
 ├── src/stock_bot/
 │   ├── main.py                          # Entry point — orchestrates the full pipeline
 │   ├── ai/
-│   │   └── catalyst_scorer.py           # GPT-4o scoring, allocation math
+│   │   └── catalyst_scorer.py           # LiteLLM-routed model scoring, allocation math
 │   ├── brokers/ib/
 │   │   ├── connect_disconnect.py        # IBKR connection singleton
 │   │   ├── buy_stocks.py                # Buy order execution (market, limit, bracket)
@@ -540,7 +557,7 @@ stock_bot/
 │   │   ├── trend_checker.py             # Multi-timeframe price trend analysis
 │   │   └── portfolio_writer.py          # Reads/writes portfolio.json + IBKR account value
 │   └── templates/
-│       ├── catalyst_prompt.txt          # Active AI prompt (edit to tune GPT behaviour)
+│       ├── catalyst_prompt.txt          # Active AI prompt (edit to tune model behaviour)
 │       └── picker_prompt.txt            # Legacy single-pick prompt (not in active use)
 │
 ├── scripts/
@@ -567,7 +584,7 @@ stock_bot/
 - Python 3.10+
 - IBKR Trader Workstation (TWS) or IB Gateway running locally
 - An IBKR paper trading account enabled
-- OpenAI API key with GPT-4o access
+- LiteLLM proxy access plus a valid `LLM_API_KEY`
 
 ### Install
 
@@ -581,7 +598,7 @@ pip install -e ".[dev,ib]"
 
 ```bash
 cp .env.example .env
-# Edit .env with your IBKR account IDs and OpenAI key
+# Edit .env with your IBKR account IDs and LiteLLM proxy settings
 ```
 
 ---
@@ -630,6 +647,8 @@ This connects on port `IB_PORT_LIVE` (default `4001`) and places real market ord
 | *(none)* | Normal run — scans, scores, and places real orders (paper or live depending on `IB_MODE`) |
 | `--test` | Dry run — runs the full pipeline but **skips order execution**. Writes output to `portfolio_test.json` instead of `portfolio.json`. Use this to verify the pipeline works before trading real money. |
 | `--sequential` | Processes one ticker at a time instead of running concurrently. Slower but easier to step through in a debugger. Combine with `--test` for safe debugging. |
+| `--ticker SYMBOL` | Single-ticker mode — skips the market scanner and runs the pipeline for one symbol only. Useful for E2E model/proxy testing. |
+| `--skip-pre-score-filter` | Debug mode — bypasses `pre_score_trend_filters` so a ticker can still reach LLM scoring during testing. |
 
 ```bash
 # Dry run — no orders placed, safe to run any time
@@ -640,6 +659,12 @@ This connects on port `IB_PORT_LIVE` (default `4001`) and places real market ord
 
 # Live run, sequential (useful for monitoring first live trade)
 .venv/bin/python -m stock_bot.main --sequential
+
+# Single-ticker dry run for E2E proxy/model testing
+.venv/bin/python -m stock_bot.main --test --sequential --ticker HAWK
+
+# Single-ticker dry run that forces LLM scoring even if the pre-score trend filter would reject it
+.venv/bin/python -m stock_bot.main --test --sequential --ticker HAWK --skip-pre-score-filter
 ```
 
 ### Close all positions (paper account only)

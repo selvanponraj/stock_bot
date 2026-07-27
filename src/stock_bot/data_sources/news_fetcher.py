@@ -1,9 +1,11 @@
 # src/stock_bot/data_sources/news_fetcher.py
 
 import asyncio
+import email.utils
 import logging
 import re
 import xml.etree.ElementTree as ET
+from datetime import datetime, timezone, timedelta
 
 import httpx
 from bs4 import BeautifulSoup
@@ -13,6 +15,40 @@ logger = logging.getLogger(__name__)
 
 _HTML_TAG_RE = re.compile(r"<[^>]+>")
 _FINVIZ_SEM  = asyncio.Semaphore(4)   # avoid Finviz rate-limit
+
+# Eastern Time offset — UTC-4 during EDT (Mar–Nov), UTC-5 during EST.
+# Finviz timestamps have no timezone; assume ET.
+_ET = timezone(timedelta(hours=-4))
+
+
+def _parse_article_time(time_str: str) -> datetime | None:
+    """Parse a news article timestamp into a timezone-aware datetime when possible."""
+    if not time_str or not time_str.strip():
+        return None
+    s = time_str.strip()
+
+    try:
+        return email.utils.parsedate_to_datetime(s)
+    except Exception:
+        pass
+
+    try:
+        return datetime.fromisoformat(s)
+    except Exception:
+        pass
+
+    now = datetime.now(_ET)
+    for fmt in ("%b %d %I:%M%p", "%b %d  %I:%M%p"):
+        try:
+            dt = datetime.strptime(s, fmt).replace(year=now.year, tzinfo=_ET)
+            if dt > now + timedelta(hours=2):
+                dt = dt.replace(year=now.year - 1)
+            return dt
+        except Exception:
+            pass
+
+    return None
+
 
 _SCRAPER_HEADERS = {
     "User-Agent": (
@@ -59,8 +95,10 @@ async def _scrape_finviz(ticker: str, client: httpx.AsyncClient) -> list[dict]:
             a_tag = tds[1].find("a")
             if not a_tag:
                 continue
+            raw_time = f"{last_date} {time_part}".strip()
             articles.append({
-                "time": f"{last_date} {time_part}".strip(),
+                "time": raw_time,
+                "published_dt": _parse_article_time(raw_time),
                 "provider": "finviz",
                 "headline": a_tag.text.strip(),
                 "body": "",
@@ -90,6 +128,7 @@ async def _scrape_yahoo(ticker: str, client: httpx.AsyncClient) -> list[dict]:
             if title:
                 articles.append({
                     "time": pub,
+                    "published_dt": _parse_article_time(pub),
                     "provider": "yahoo",
                     "headline": title,
                     "body": desc,
@@ -119,6 +158,7 @@ async def _scrape_google(ticker: str, client: httpx.AsyncClient) -> list[dict]:
             if title:
                 articles.append({
                     "time": pub,
+                    "published_dt": _parse_article_time(pub),
                     "provider": "google_news",
                     "headline": title,
                     "body": desc,
@@ -191,6 +231,23 @@ async def _fetch_ibkr_batch(
     max_articles: int   = config.get("max_articles", 5)
     sem = asyncio.Semaphore(5)
 
+    # Resolve conId for any entries that don't have one (e.g. manually injected tickers).
+    missing = [e for e in tickers if not e.get("conId")]
+    if missing:
+        from ib_insync import Stock
+        from stock_bot.config.settings import ib_settings
+
+        async def _resolve_con_id(entry: dict) -> None:
+            contract = Stock(entry["ticker"], ib_settings.exchange, ib_settings.currency)
+            try:
+                qualified = await ib.qualifyContractsAsync(contract)
+                if qualified:
+                    entry["conId"] = qualified[0].conId
+            except Exception:
+                logger.warning("news_fetcher: qualifyContracts failed for %s — skipping IBKR news", entry["ticker"])
+
+        await asyncio.gather(*[_resolve_con_id(e) for e in missing])
+
     async def _fetch_article(ticker: str, hl) -> dict:
         try:
             article = await asyncio.wait_for(
@@ -205,8 +262,10 @@ async def _fetch_ibkr_batch(
             body = ""
         except Exception:
             body = ""
+        raw_time = str(hl.time)
         return {
-            "time": str(hl.time),
+            "time": raw_time,
+            "published_dt": _parse_article_time(raw_time),
             "provider": hl.providerCode,
             "headline": hl.headline,
             "body": body,
@@ -214,7 +273,10 @@ async def _fetch_ibkr_batch(
 
     async def _fetch_one(entry: dict) -> tuple[str, list[dict]]:
         ticker = entry["ticker"]
-        con_id = entry["conId"]
+        con_id = entry.get("conId")
+        if not con_id:
+            logger.warning("news_fetcher: no conId for %s — skipping IBKR news", ticker)
+            return ticker, []
         async with sem:
             try:
                 headlines = await asyncio.wait_for(

@@ -229,18 +229,30 @@ def buy_stock(
 
     elif trailing_stop_pct is not None:
         parent = _entry_order("BUY", shares, limit_price)
-        parent_trade = ib.placeOrder(contract, parent)
-        trades.append(parent_trade)
+        if limit_price is None:
+            # IBKR Error 328: trailing stops can only attach to LMT/STP-LMT parents,
+            # not MKT orders. Transmit the market buy standalone; trailing stop skipped.
+            logger.warning(
+                "Trailing stop skipped for %s — IBKR does not allow trailing stops "
+                "on MKT orders (Error 328). Submitting plain MKT buy.",
+                ticker,
+            )
+            parent.transmit = True
+            parent_trade = ib.placeOrder(contract, parent)
+            trades.append(parent_trade)
+        else:
+            parent_trade = ib.placeOrder(contract, parent)
+            trades.append(parent_trade)
 
-        trail_order = Order(
-            action="SELL",
-            orderType="TRAIL",
-            trailingPercent=trailing_stop_pct,
-            totalQuantity=shares,
-            parentId=parent_trade.order.orderId,
-            transmit=True,
-        )
-        trades.append(ib.placeOrder(contract, trail_order))
+            trail_order = Order(
+                action="SELL",
+                orderType="TRAIL",
+                trailingPercent=trailing_stop_pct,
+                totalQuantity=shares,
+                parentId=parent_trade.order.orderId,
+                transmit=True,
+            )
+            trades.append(ib.placeOrder(contract, trail_order))
         logger.info(
             "BUY %s x%.4f %s | trailing stop %.2f%%",
             ticker,
@@ -364,6 +376,32 @@ async def _last_price_async(contract: Stock, ib: IB) -> float:
     )
 
 
+async def get_price_async(ticker: str, ib: IB) -> float:
+    """Fetch the current market price for a ticker (live, falls back to delayed)."""
+    contract = await _qualify_async(ticker, ib)
+    return await _last_price_async(contract, ib)
+
+
+async def place_trailing_stop_async(
+    ticker: str,
+    ib: IB,
+    shares: int,
+    trailing_pct: float,
+) -> Trade:
+    """Place a standalone trailing-stop SELL order for an existing filled position."""
+    contract = await _qualify_async(ticker, ib)
+    order = Order(
+        action="SELL",
+        orderType="TRAIL",
+        totalQuantity=shares,
+        trailingPercent=trailing_pct,
+        transmit=True,
+    )
+    trade = ib.placeOrder(contract, order)
+    logger.info("Trail stop placed: SELL %s x%d TRAIL %.1f%%", ticker, shares, trailing_pct)
+    return trade
+
+
 async def buy_stock_async(
     ticker: str,
     ib: IB,
@@ -436,13 +474,25 @@ async def buy_stock_async(
 
     elif trailing_stop_pct is not None:
         parent = _entry_order("BUY", shares, limit_price)
-        parent_trade = ib.placeOrder(contract, parent)
-        trades.append(parent_trade)
-        trail_order = Order(
-            action="SELL", orderType="TRAIL", trailingPercent=trailing_stop_pct,
-            totalQuantity=shares, parentId=parent_trade.order.orderId, transmit=True,
-        )
-        trades.append(ib.placeOrder(contract, trail_order))
+        if limit_price is None:
+            # IBKR Error 328: trailing stops can only attach to LMT/STP-LMT parents,
+            # not MKT orders. Transmit the market buy standalone; trailing stop skipped.
+            logger.warning(
+                "Trailing stop skipped for %s — IBKR does not allow trailing stops "
+                "on MKT orders (Error 328). Submitting plain MKT buy.",
+                ticker,
+            )
+            parent.transmit = True
+            parent_trade = ib.placeOrder(contract, parent)
+            trades.append(parent_trade)
+        else:
+            parent_trade = ib.placeOrder(contract, parent)
+            trades.append(parent_trade)
+            trail_order = Order(
+                action="SELL", orderType="TRAIL", trailingPercent=trailing_stop_pct,
+                totalQuantity=shares, parentId=parent_trade.order.orderId, transmit=True,
+            )
+            trades.append(ib.placeOrder(contract, trail_order))
         logger.info(
             "BUY %s x%.4f %s | trailing stop %.2f%%",
             ticker, shares,

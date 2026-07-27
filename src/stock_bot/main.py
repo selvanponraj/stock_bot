@@ -5,10 +5,11 @@ import asyncio
 import json
 import logging
 import sys
+from datetime import date as date_type, timedelta
 from pathlib import Path
 
 from stock_bot.core.logging_config import setup_logging
-from stock_bot.config.settings import ib_settings
+from stock_bot.config.settings import ib_settings, bot_settings
 from stock_bot.brokers.ib.connect_disconnect import connect_ib_async, disconnect_ib
 from stock_bot.brokers.ib.buy_stocks import buy_stock_async
 from stock_bot.data_sources.scanner import get_scanner_universe_async
@@ -20,6 +21,7 @@ from stock_bot.data_sources.trend_checker import (
     get_spy_day_return_async,
     get_trend_for_scoring_async,
     fmt_trend_for_prompt,
+    fmt_volume_for_prompt,
 )
 from stock_bot.ai.catalyst_scorer import score_candidates, filter_and_rank
 from stock_bot.brokers.ib.sell_all import close_position
@@ -31,6 +33,28 @@ from stock_bot.data_sources.portfolio_writer import (
 )
 
 _CONFIG_DIR = Path(__file__).parent / "config"
+
+
+async def _build_single_ticker_entry(ticker: str, ib) -> dict | None:
+    """Qualify one ticker through IBKR so downstream code gets scanner-like fields."""
+    from ib_insync import Stock
+
+    try:
+        qualified = await ib.qualifyContractsAsync(Stock(ticker, "SMART", "USD"))
+    except Exception:
+        logging.getLogger(__name__).warning(
+            "Could not qualify single ticker %s through IBKR", ticker, exc_info=True
+        )
+        return None
+
+    if not qualified:
+        logging.getLogger(__name__).warning(
+            "IBKR did not return a contract for single ticker %s", ticker
+        )
+        return None
+
+    contract = qualified[0]
+    return {"ticker": contract.symbol, "conId": contract.conId}
 
 
 def _load_picker_config() -> dict:
@@ -54,6 +78,25 @@ async def _safe(coro, default=None):
         return default
 
 
+async def _get_startup_positions(ib):
+    """Best-effort startup position sync with a bounded wait.
+
+    Returns (positions, verified). `verified` is False when IBKR account state
+    could not be confirmed in time, so callers can fail closed for trading.
+    """
+    held_positions = ib.positions(account=ib_settings.account)
+    if held_positions:
+        return held_positions, True
+
+    try:
+        await asyncio.wait_for(ib.reqPositionsAsync(), timeout=10)
+    except Exception as exc:
+        logger.warning("Could not verify IBKR positions during startup (%s)", exc)
+        return ib.positions(account=ib_settings.account), False
+
+    return ib.positions(account=ib_settings.account), True
+
+
 async def main():
     # ------------------------------------------------------------------ #
     # SETUP — parse flags, initialise logging, read picker_config.json   #
@@ -69,9 +112,21 @@ async def main():
         action="store_true",
         help="Sequential mode: run one ticker at a time — slower but easier to debug in VSCode",
     )
+    parser.add_argument(
+        "--ticker",
+        type=str,
+        help="Single-ticker mode: skip the market scanner and run the pipeline for one symbol only",
+    )
+    parser.add_argument(
+        "--skip-pre-score-filter",
+        action="store_true",
+        help="Debug mode: bypass pre_score_trend_filters before LLM scoring",
+    )
     args = parser.parse_args()
     test_mode: bool = args.test
     sequential: bool = args.sequential
+    single_ticker: str | None = args.ticker.upper().strip() if args.ticker else None
+    skip_pre_score_filter: bool = args.skip_pre_score_filter
 
     setup_logging()
     logger = logging.getLogger(__name__)
@@ -80,6 +135,10 @@ async def main():
         logger.info("*** TEST MODE — output goes to portfolio_test.json, real data untouched ***")
     if sequential:
         logger.info("*** SEQUENTIAL MODE — tickers processed one at a time ***")
+    if single_ticker:
+        logger.info("*** SINGLE-TICKER MODE — running pipeline for %s only ***", single_ticker)
+    if skip_pre_score_filter:
+        logger.info("*** DEBUG MODE — pre-score trend filter disabled ***")
 
     logger.info(
         "Starting stock bot (mode=%s, host=%s, port=%s, client_id=%s)",
@@ -125,7 +184,14 @@ async def main():
     await asyncio.sleep(2)
 
     # Sanity check: this is a cash-only account — shorts must never exist
-    held_positions = ib.positions(account=ib_settings.account)
+    held_positions, positions_verified = await _get_startup_positions(ib)
+    if not positions_verified:
+        logger.error(
+            "Could not verify account positions during startup — aborting session for safety"
+        )
+        disconnect_ib()
+        sys.exit(1)
+
     short_positions = [
         p for p in held_positions
         if p.contract.secType == "STK" and p.position < 0
@@ -159,11 +225,20 @@ async def main():
     # Sequential: scan codes run one at a time inside get_scanner_universe_async.
     # Parallel:   all scan codes run concurrently (~15 s → ~2 s).         #
     # ------------------------------------------------------------------ #
-    universe = await get_scanner_universe_async(ib, config["scanner"])
+    if single_ticker:
+        single_entry = await _build_single_ticker_entry(single_ticker, ib)
+        if not single_entry:
+            logger.error("Could not build IBKR contract metadata for %s", single_ticker)
+            disconnect_ib()
+            sys.exit(1)
+        universe = [single_entry]
+        logger.info("Single-ticker universe: %s (conId=%s)", single_entry["ticker"], single_entry["conId"])
+    else:
+        universe = await get_scanner_universe_async(ib, config["scanner"])
 
-    # Remove any ticker on the exclusion list before further processing
-    universe = [s for s in universe if s["ticker"] not in excluded_set]
-    logger.info("Scanner universe: %d unique tickers", len(universe))
+        # Remove any ticker on the exclusion list before further processing
+        universe = [s for s in universe if s["ticker"] not in excluded_set]
+        logger.info("Scanner universe: %d unique tickers", len(universe))
 
     # Semaphore for IBKR historical data pacing (parallel mode only)
     hist_sem = asyncio.Semaphore(10)
@@ -276,21 +351,24 @@ async def main():
     # Keep both the raw dict (for filtering) and the formatted string (for GPT).
     raw_trend_by_ticker: dict[str, dict] = {}
     trend_by_ticker: dict[str, str] = {}
+    volume_by_ticker: dict[str, str] = {}
     for ticker, trend in zip(tickers_with_news, trend_results):
         if trend:
             raw_trend_by_ticker[ticker] = trend
         trend_by_ticker[ticker] = fmt_trend_for_prompt(trend)
-        logger.info("trend: %s — %s", ticker, trend_by_ticker[ticker])
+        volume_by_ticker[ticker] = fmt_volume_for_prompt(trend)
+        logger.info("trend: %s — %s | volume: %s", ticker, trend_by_ticker[ticker], volume_by_ticker[ticker])
 
     # ------------------------------------------------------------------ #
     # STEP 4b — PRE-SCORE TREND FILTER                                     #
     # Drop tickers that don't meet minimum weekly/monthly/etc thresholds   #
-    # before sending to OpenAI.  This saves GPT calls and quota.           #
+    # before sending to the configured LLM. This saves AI calls and quota. #
     # Configured via "pre_score_trend_filters" in picker_config.json.      #
     # Fail-open: tickers with no trend data are kept (data was unavailable).#
     # ------------------------------------------------------------------ #
     pre_score_filters: dict = config.get("pre_score_trend_filters", {})
-    if pre_score_filters:
+    pre_score_rejected: set[str] = set()  # tickers explicitly failed — never re-enter via expansion
+    if pre_score_filters and not skip_pre_score_filter:
         before_count = len(news_by_ticker)
         filtered_news: dict = {}
         for ticker, articles in news_by_ticker.items():
@@ -322,6 +400,8 @@ async def main():
                     break
             if passed:
                 filtered_news[ticker] = articles
+            else:
+                pre_score_rejected.add(ticker)
         news_by_ticker = filtered_news
         logger.warning(
             "pre_score_filter: %d → %d candidates after trend pre-filter",
@@ -329,7 +409,7 @@ async def main():
         )
 
     # Cap to the most-newsworthy tickers to keep the scoring phase short.
-    # More articles = richer context for GPT and a stronger catalyst signal.
+    # More articles = richer context for the model and a stronger catalyst signal.
     max_candidates: int = config.get("max_score_candidates", 30)
     if len(news_by_ticker) > max_candidates:
         news_by_ticker = dict(
@@ -341,16 +421,21 @@ async def main():
 
     # ------------------------------------------------------------------ #
     # STEP 5 — AI SCORING                                                  #
-    # Sequential: one GPT call at a time — easy to step through.          #
-    # Parallel:   up to 10 concurrent GPT calls via thread-pool executor. #
+    # Sequential: one LLM call at a time — easy to step through.          #
+    # Parallel:   up to 10 concurrent LLM calls via thread-pool executor. #
     # ------------------------------------------------------------------ #
+    if spy_return is not None:
+        spy_context = f"SPY is {'up' if spy_return >= 0 else 'down'} {abs(spy_return):.2f}% today."
+    else:
+        spy_context = "SPY return unavailable."
+
     if sequential:
-        all_scored = score_candidates(news_by_ticker, excluded_set, trend_by_ticker, sequential=True)
+        all_scored = score_candidates(news_by_ticker, excluded_set, trend_by_ticker, volume_by_ticker, spy_context=spy_context, sequential=True)
     else:
         loop = asyncio.get_running_loop()
         all_scored = await loop.run_in_executor(
             None,
-            lambda: score_candidates(news_by_ticker, excluded_set, trend_by_ticker),
+            lambda: score_candidates(news_by_ticker, excluded_set, trend_by_ticker, volume_by_ticker, spy_context=spy_context),
         )
 
     # ------------------------------------------------------------------ #
@@ -389,6 +474,7 @@ async def main():
             s for s in universe
             if s["ticker"] not in already_scored
             and s["ticker"] not in excluded_set
+            and s["ticker"] not in pre_score_rejected
         ]
         # Still enforce the gap filter on these extras
         if conservative_extras:
@@ -424,12 +510,12 @@ async def main():
                 trend_by_ticker[ticker] = fmt_trend_for_prompt(trend)
 
             if sequential:
-                extra_scored = score_candidates(extra_news, excluded_set, trend_by_ticker, sequential=True)
+                extra_scored = score_candidates(extra_news, excluded_set, trend_by_ticker, volume_by_ticker, spy_context=spy_context, sequential=True)
             else:
                 loop = asyncio.get_running_loop()
                 extra_scored = await loop.run_in_executor(
                     None,
-                    lambda: score_candidates(extra_news, excluded_set, trend_by_ticker),
+                    lambda: score_candidates(extra_news, excluded_set, trend_by_ticker, volume_by_ticker, spy_context=spy_context),
                 )
 
             # Merge with original scored list and re-rank at the score floor
@@ -448,6 +534,58 @@ async def main():
             p.get("expected_gain_pct", 0), p.get("allocation_pct", 0), p["reason"],
         )
 
+    # Multi-day hold: flag high-conviction picks to skip EOD liquidation.
+    multi_day_min = config.get("multi_day_hold_min_score", 0)
+    multi_day_days = config.get("multi_day_max_days", 3)
+    if multi_day_min:
+        today = date_type.today()
+        days_added = 0
+        hold_date = today
+        while days_added < multi_day_days:
+            hold_date += timedelta(days=1)
+            if hold_date.weekday() < 5:
+                days_added += 1
+        hold_until = hold_date.isoformat()
+        for pick in picks:
+            if pick.get("score", 0) >= multi_day_min:
+                pick["hold_until"] = hold_until
+                logger.info(
+                    "Multi-day hold: %s score=%d — holding until %s",
+                    pick["ticker"], pick["score"], hold_until,
+                )
+
+    # Runner-ups: scored bullish stocks not in final picks, top 10 by score.
+    picked_tickers = {p["ticker"] for p in picks}
+    runner_ups = [
+        {
+            "ticker": s["ticker"],
+            "score": s["score"],
+            "direction": s["direction"],
+            "risk": s.get("risk"),
+            "expected_gain_pct": s.get("expected_gain_pct"),
+            "reason": s["reason"],
+            "trend_summary": s.get("trend_summary", ""),
+        }
+        for s in sorted(all_scored, key=lambda x: x.get("score", 0), reverse=True)
+        if s["ticker"] not in picked_tickers and s.get("direction") == "bullish"
+    ][:10]
+
+    # Score^2 allocation re-weighting — concentrates capital on highest-conviction picks.
+    # Risk>=3 picks use half their score for weighting.
+    if picks:
+        def _alloc_score(p: dict) -> float:
+            score = max(float(p.get("score", 1)), 1.0)
+            return score * 0.5 if p.get("risk", 1) >= 3 else score
+
+        sq_total = sum(_alloc_score(p) ** 2 for p in picks)
+        if sq_total > 0:
+            for p in picks:
+                p["allocation_pct"] = round((_alloc_score(p) ** 2) / sq_total * 100, 1)
+            logger.info(
+                "Allocations re-weighted (score^2, risk>=3 half-weight): %s",
+                {p["ticker"]: f'{p["allocation_pct"]:.1f}%' for p in picks},
+            )
+
     # ------------------------------------------------------------------ #
     # STEP 7 — ORDER EXECUTION                                             #
     # Determine capital base, size each position by allocation_pct, submit #
@@ -455,15 +593,37 @@ async def main():
     # ------------------------------------------------------------------ #
     _portfolio = load_portfolio(test_mode=test_mode)
 
-    # Prefer the live IBKR NetLiquidation value; fall back to last recorded
-    # open_value in portfolio.json if the account query fails.
-    live_balance = get_live_account_value(ib)
-    if live_balance is not None:
-        open_value = live_balance
-        logger.info("Capital base: $%.2f (live from IBKR NetLiquidation)", open_value)
+    # Capital base priority:
+    # 1) If BOT_CAPITAL_BASE_USD is set, use it as the initial seed only.
+    #    After the first saved session, roll forward using the bot's own prior
+    #    portfolio_close_value from portfolio.json / portfolio_test.json.
+    # 2) Otherwise use live IBKR balance.
+    # 3) Fall back to portfolio history / initial investment.
+    if bot_settings.capital_base_usd is not None:
+        if _portfolio.get("sessions"):
+            open_value = _get_open_value(_portfolio)
+            open_value_source = "prior bot session close"
+            logger.info(
+                "Capital base: $%.2f (rolling from prior bot session close)",
+                open_value,
+            )
+        else:
+            open_value = bot_settings.capital_base_usd
+            open_value_source = "BOT_CAPITAL_BASE_USD initial seed"
+            logger.info(
+                "Capital base: $%.2f (initial seed from BOT_CAPITAL_BASE_USD)",
+                open_value,
+            )
     else:
-        open_value = _get_open_value(_portfolio)
-        logger.info("Capital base: $%.2f (from portfolio.json — IBKR balance unavailable)", open_value)
+        live_balance = get_live_account_value(ib)
+        if live_balance is not None:
+            open_value = live_balance
+            open_value_source = "live IBKR account value"
+            logger.info("Capital base: $%.2f (live from IBKR NetLiquidation)", open_value)
+        else:
+            open_value = _get_open_value(_portfolio)
+            open_value_source = "portfolio.json fallback"
+            logger.info("Capital base: $%.2f (from portfolio.json — IBKR balance unavailable)", open_value)
 
     trades_by_ticker: dict[str, list] = {}
     if picks and test_mode:
@@ -590,6 +750,8 @@ async def main():
         trades_by_ticker=None if test_mode else trades_by_ticker,
         open_value_override=open_value,
         qqq_price_override=qqq_price,
+        open_value_source=open_value_source,
+        runner_ups=runner_ups,
     )
 
     # ------------------------------------------------------------------ #

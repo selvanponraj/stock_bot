@@ -2,6 +2,7 @@
 
 import json
 import logging
+import re
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from functools import lru_cache
@@ -10,14 +11,17 @@ from importlib.resources import files
 import openai
 from openai import OpenAI
 
+from stock_bot.config.settings import ai_settings
+
 logger = logging.getLogger(__name__)
 
-MODEL       = "gpt-4o-mini"
 TEMPERATURE = 0.3
 MAX_WORKERS = 1
 
 _ALLOC_MIN_PCT = 5.0
 _ALLOC_MAX_PCT = 35.0
+
+_JSON_OBJECT_RE = re.compile(r"\{.*\}", re.DOTALL)
 
 
 # ── Prompt template ────────────────────────────────────────────────────────────
@@ -43,14 +47,97 @@ def _format_news_items(articles: list[dict]) -> str:
 
 
 def _parse_json_response(raw: str) -> dict:
-    """Strip markdown fences and parse JSON."""
-    raw = raw.strip()
+    """Strip fences/explanations and parse the first JSON object found."""
+    raw = (raw or "").strip()
+    if not raw:
+        raise ValueError("empty model response")
+
     if raw.startswith("```"):
-        raw = raw.split("```")[1]
+        raw = raw.split("```", 2)[1]
         if raw.startswith("json"):
             raw = raw[4:]
         raw = raw.strip()
-    return json.loads(raw)
+
+    try:
+        return json.loads(raw)
+    except json.JSONDecodeError:
+        match = _JSON_OBJECT_RE.search(raw)
+        if not match:
+            raise
+        return json.loads(match.group(0))
+
+
+def _build_prompt_parts(
+    ticker: str,
+    articles: list[dict],
+    trend_summary: str,
+    volume_summary: str,
+    spy_context: str,
+) -> tuple[str, str]:
+    template = _load_prompt_template()
+    marker = "Ticker: {ticker}"
+    if marker in template:
+        instructions, _ = template.split(marker, 1)
+    else:
+        instructions = template
+
+    user_payload = (
+        f"Ticker: {ticker}\n\n"
+        f"Market context:\n{spy_context}\n\n"
+        f"Price trend:\n{trend_summary}\n\n"
+        f"Volume context:\n{volume_summary}\n\n"
+        f"Recent news:\n{_format_news_items(articles)}"
+    )
+    return instructions.strip(), user_payload.strip()
+
+
+def _extract_response_text(response) -> str:
+    text = getattr(response, "output_text", "") or ""
+    if text:
+        return text.strip()
+
+    output = getattr(response, "output", None) or []
+    parts: list[str] = []
+    for item in output:
+        item_type = getattr(item, "type", None)
+        content = getattr(item, "content", None) or []
+        for entry in content:
+            entry_text = getattr(entry, "text", None)
+            if entry_text:
+                parts.append(entry_text)
+        if item_type == "message":
+            item_text = getattr(item, "text", None)
+            if item_text:
+                parts.append(item_text)
+    return "\n".join(part.strip() for part in parts if part).strip()
+
+
+def _score_via_chat(client: OpenAI, instructions: str, user_payload: str):
+    return client.chat.completions.create(
+        model=ai_settings.model,
+        messages=[
+            {"role": "system", "content": f"{instructions}\n\nRespond with JSON only."},
+            {"role": "user", "content": user_payload},
+        ],
+        max_tokens=300,
+    )
+
+
+def _score_via_responses(client: OpenAI, instructions: str, user_payload: str):
+    return client.responses.create(
+        model=ai_settings.model,
+        instructions=instructions,
+        input=f"{user_payload}\n\nRespond with JSON only.",
+        max_output_tokens=500,
+        reasoning={"effort": "low"},
+        text={"format": {"type": "json_object"}},
+    )
+
+
+def _response_status_summary(response) -> str:
+    status = getattr(response, "status", None)
+    incomplete = getattr(response, "incomplete_details", None)
+    return f"status={status!r}, incomplete_details={incomplete!r}"
 
 
 # ── Per-ticker scoring ────────────────────────────────────────────────────────
@@ -60,13 +147,10 @@ def _score_ticker(
     ticker: str,
     articles: list[dict],
     trend_summary: str,
+    volume_summary: str,
+    spy_context: str,
 ) -> dict:
-    prompt = (
-        _load_prompt_template()
-        .replace("{ticker}", ticker)
-        .replace("{trend_summary}", trend_summary)
-        .replace("{news_items}", _format_news_items(articles))
-    )
+    instructions, user_payload = _build_prompt_parts(ticker, articles, trend_summary, volume_summary, spy_context)
     _default = {
         "ticker": ticker,
         "score": 0,
@@ -77,18 +161,25 @@ def _score_ticker(
     }
     for attempt in range(4):
         try:
-            response = client.chat.completions.create(
-                model=MODEL,
-                messages=[{"role": "system", "content": prompt}],
-                temperature=TEMPERATURE,
-                max_tokens=200,
-            )
-            parsed = _parse_json_response(response.choices[0].message.content or "")
-            score         = int(parsed.get("score", 0))
-            direction     = str(parsed.get("direction", "bearish")).lower()
-            risk          = max(1, min(5, int(parsed.get("risk", 3))))
+            if ai_settings.api_mode == "responses":
+                response = _score_via_responses(client, instructions, user_payload)
+                raw_content = _extract_response_text(response)
+                if not raw_content:
+                    raise ValueError(
+                        f"empty responses output ({_response_status_summary(response)})"
+                    )
+            else:
+                response = _score_via_chat(client, instructions, user_payload)
+                raw_content = response.choices[0].message.content or ""
+                if not raw_content.strip():
+                    raise ValueError("empty chat completion output")
+
+            parsed = _parse_json_response(raw_content)
+            score = int(parsed.get("score", 0))
+            direction = str(parsed.get("direction", "bearish")).lower()
+            risk = max(1, min(5, int(parsed.get("risk", 3))))
             expected_gain = float(parsed.get("expected_gain_pct", 0.0))
-            reason        = str(parsed.get("reason", ""))
+            reason = str(parsed.get("reason", ""))
             logger.info(
                 "catalyst_scorer: %s score=%d dir=%s risk=%d gain=%.1f%% | %s",
                 ticker, score, direction, risk, expected_gain, reason,
@@ -112,8 +203,14 @@ def _score_ticker(
             else:
                 logger.warning("catalyst_scorer: rate limit — giving up on %s", ticker)
                 return _default
-        except Exception:
-            logger.warning("catalyst_scorer: failed to score %s — defaulting to 0", ticker, exc_info=True)
+        except Exception as exc:
+            logger.warning(
+                "catalyst_scorer: failed to score %s — defaulting to 0 (%s: %s)",
+                ticker,
+                type(exc).__name__,
+                exc,
+                exc_info=True,
+            )
             return _default
 
 
@@ -171,19 +268,22 @@ def score_candidates(
     news_by_ticker: dict[str, list[dict]],
     excluded: set[str],
     trend_by_ticker: dict[str, str] | None = None,
+    volume_by_ticker: dict[str, str] | None = None,
+    spy_context: str = "SPY return unavailable.",
     sequential: bool = False,
 ) -> list[dict]:
     """
-    Score every ticker in news_by_ticker with GPT in parallel.
+    Score every ticker in news_by_ticker with the configured LLM in parallel.
 
     Returns the full raw list (unfiltered, unsorted) so the caller can
-    apply different thresholds without re-calling GPT.
+    apply different thresholds without re-calling the LLM.
 
     Each result dict has keys: ticker, score, direction, risk,
     expected_gain_pct, reason, trend_summary.
     """
-    client = OpenAI()
+    client = OpenAI(api_key=ai_settings.api_key, base_url=ai_settings.base_url)
     trend_by_ticker = trend_by_ticker or {}
+    volume_by_ticker = volume_by_ticker or {}
 
     candidates = {
         ticker: articles
@@ -191,7 +291,10 @@ def score_candidates(
         if ticker not in excluded and articles
     }
 
-    logger.info("catalyst_scorer: scoring %d tickers with news", len(candidates))
+    logger.info(
+        "catalyst_scorer: scoring %d tickers with news (mode=%s, model=%s)",
+        len(candidates), ai_settings.api_mode, ai_settings.model,
+    )
 
     results: list[dict] = []
     with ThreadPoolExecutor(max_workers=1 if sequential else MAX_WORKERS) as executor:
@@ -202,6 +305,8 @@ def score_candidates(
                 ticker,
                 articles,
                 trend_by_ticker.get(ticker, "unavailable"),
+                volume_by_ticker.get(ticker, "unavailable"),
+                spy_context,
             ): ticker
             for ticker, articles in candidates.items()
         }
@@ -232,8 +337,8 @@ def filter_and_rank(
         and r.get("expected_gain_pct", 0.0) >= min_expected_gain_pct
     ]
     rejected_bearish = [r["ticker"] for r in scored if r["direction"] != "bullish"]
-    rejected_score   = [r["ticker"] for r in scored if r["direction"] == "bullish" and r["score"] < min_score]
-    rejected_gain    = [
+    rejected_score = [r["ticker"] for r in scored if r["direction"] == "bullish" and r["score"] < min_score]
+    rejected_gain = [
         r["ticker"] for r in scored
         if r["direction"] == "bullish"
         and r["score"] >= min_score

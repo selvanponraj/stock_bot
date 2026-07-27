@@ -3,6 +3,7 @@
 import json
 import logging
 import math
+import urllib.request
 from datetime import datetime, date as date_type
 from pathlib import Path
 
@@ -53,6 +54,28 @@ def get_live_account_value(ib: IB) -> float | None:
     return None
 
 
+def get_net_liquidation(ib: IB) -> float | None:
+    """Return the NetLiquidation value from the live IBKR account."""
+    account = ib_settings.account
+    if not account:
+        logger.warning("portfolio_writer: IB_ACCOUNT not configured — cannot read NetLiquidation")
+        return None
+    try:
+        vals = {v.tag: v for v in ib.accountValues(account=account) if v.currency == "USD"}
+        net_liq = vals.get("NetLiquidation")
+        if net_liq is not None:
+            value = float(net_liq.value)
+            logger.info("portfolio_writer: NetLiquidation = $%.2f", value)
+            return value
+        logger.warning(
+            "portfolio_writer: NetLiquidation not found — got %d account values for %s",
+            len(vals), account,
+        )
+    except Exception:
+        logger.warning("portfolio_writer: could not read NetLiquidation from IBKR", exc_info=True)
+    return None
+
+
 def _get_last_price(ticker: str, ib: IB) -> float | None:
     """Fetch the most recent traded price from IBKR (last 1-min bar)."""
     contract = Stock(ticker, "SMART", "USD")
@@ -73,6 +96,26 @@ def _get_last_price(ticker: str, ib: IB) -> float | None:
             return round(float(bars[-1].close), 4)
     except Exception:
         logger.warning("portfolio_writer: price fetch failed for %s", ticker)
+    return None
+
+
+def _get_nasdaq_price() -> float | None:
+    """Fetch the NASDAQ Composite (^IXIC) closing price from Yahoo Finance."""
+    url = 'https://query1.finance.yahoo.com/v8/finance/chart/%5EIXIC?interval=1d&range=5d'
+    try:
+        req = urllib.request.Request(url, headers={'User-Agent': 'Mozilla/5.0'})
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            data = json.loads(resp.read())
+        result = data['chart']['result'][0]
+        price = result['meta'].get('regularMarketPrice')
+        if price:
+            return round(float(price), 2)
+        closes = result['indicators']['quote'][0]['close']
+        for val in reversed(closes):
+            if val is not None:
+                return round(float(val), 2)
+    except Exception:
+        logger.warning("portfolio_writer: NASDAQ price fetch failed")
     return None
 
 
@@ -123,6 +166,8 @@ def write_session(
     trades_by_ticker: dict | None = None,
     open_value_override: float | None = None,
     qqq_price_override: float | None = None,
+    open_value_source: str | None = None,
+    runner_ups: list[dict] | None = None,
 ) -> None:
     """
     Write today's session to portfolio.json using actual IBKR fill data when
@@ -137,14 +182,14 @@ def write_session(
         trades_by_ticker: {ticker: [Trade, ...]} — actual IBKR trade objects
             returned by buy_stock().  When a filled trade is present the actual
             avgFillPrice / filled qty are used instead of estimated prices.
-        open_value_override: Actual account balance from IBKR (NetLiquidation).
-            When supplied this is used as the session open value instead of
-            reading the previous session's close from portfolio.json.
+        open_value_override: Precomputed capital base to use as the session
+            open value instead of reading the previous session's close from
+            portfolio.json.
+        open_value_source: Human-readable label describing where
+            open_value_override came from (for logging only).
+        runner_ups: Optional list of bullish scored candidates that were not
+            selected as final picks. Used by the dashboard for inspection only.
     """
-    if not picks:
-        logger.info("portfolio_writer: no picks — skipping session write")
-        return
-
     if test_mode:
         logger.info("portfolio_writer: TEST MODE — writing to portfolio_test.json")
 
@@ -154,7 +199,8 @@ def write_session(
     # Use live IBKR balance when provided; otherwise fall back to JSON history
     if open_value_override is not None:
         open_value = open_value_override
-        logger.info("portfolio_writer: open_value = $%.2f (from IBKR)", open_value)
+        source_label = open_value_source or "override"
+        logger.info("portfolio_writer: open_value = $%.2f (from %s)", open_value, source_label)
     else:
         open_value = _get_open_value(portfolio)
         logger.info("portfolio_writer: open_value = $%.2f (from portfolio.json)", open_value)
@@ -175,6 +221,52 @@ def write_session(
     else:
         qqq_price = _get_last_price("QQQ", ib)
         logger.info("portfolio_writer: QQQ price = %s", qqq_price)
+
+    sessions = portfolio.get("sessions", [])
+    initial_qqq = sessions[0].get("qqq_buy_price") if sessions else qqq_price
+    qqq_indexed = (
+        round((qqq_price / initial_qqq) * float(portfolio["initial_investment"]), 2)
+        if (initial_qqq and qqq_price and initial_qqq > 0) else
+        float(portfolio["initial_investment"])
+    )
+
+    if not picks:
+        logger.info("portfolio_writer: no picks — recording empty session")
+        session = {
+            "date": today,
+            "mode": mode,
+            "spy_return_pct": round(spy_return, 3) if spy_return is not None else None,
+            "picks": [],
+            "runner_ups": runner_ups or [],
+            "no_picks": True,
+            "qqq_buy_price": qqq_price,
+            "qqq_close_price": None,
+            "qqq_day_return_pct": None,
+            "portfolio_open_value": round(open_value, 2),
+            "portfolio_close_value": round(open_value, 2),
+            "session_return_pct": 0.0,
+            "session_return_usd": 0.0,
+        }
+
+        idx = next((i for i, s in enumerate(sessions) if s.get("date") == today), None)
+        if idx is not None:
+            sessions[idx] = session
+            logger.info("portfolio_writer: replaced existing session for %s", today)
+        else:
+            sessions.append(session)
+        portfolio["sessions"] = sessions
+
+        equity_curve = portfolio.get("equity_curve", [])
+        eq_point = {"date": today, "portfolio_value": round(open_value, 2), "qqq_indexed": qqq_indexed}
+        eq_idx = next((i for i, e in enumerate(equity_curve) if e.get("date") == today), None)
+        if eq_idx is not None:
+            equity_curve[eq_idx] = eq_point
+        else:
+            equity_curve.append(eq_point)
+        portfolio["equity_curve"] = equity_curve
+
+        save_portfolio(portfolio, test_mode=test_mode)
+        return
 
     # Build per-pick entries.
     # Priority: actual IBKR fill → estimated from market data
@@ -274,6 +366,7 @@ def write_session(
         "mode": mode,
         "spy_return_pct": round(spy_return, 3) if spy_return is not None else None,
         "picks": pick_entries,
+        "runner_ups": runner_ups or [],
         "qqq_buy_price": qqq_price,
         "qqq_close_price": None,
         "qqq_day_return_pct": None,
